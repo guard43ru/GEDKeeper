@@ -1,0 +1,333 @@
+# Собирает RPM из исходников тега, проверяет установку и запуск, публикует релиз в форке.
+# Вызывается из sync.yml; вручную по умолчанию только собирает (artifacts, без релиза).
+name: Build RPM
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Тег в форке, например v3.16.0
+        type: string
+        required: true
+      publish:
+        description: Опубликовать релиз (иначе только artifacts)
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Без github.workflow: при вызове из sync.yml там имя вызывающего.
+concurrency:
+  group: build-rpm-${{ inputs.tag }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Проверить формат тега
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Недопустимый тег, нужен вид v3.16.0"
+            exit 1
+          fi
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, platform: Linux, runner: ubuntu-24.04 }
+          - { arch: aarch64, platform: Linux_ARM, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      DOTNET_NOLOGO: true
+    steps:
+      # Исходники и наш CI лежат в разных ветках, поэтому два checkout.
+      - name: Исходники тега
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: src
+          submodules: recursive
+          persist-credentials: false
+
+      # workflow_sha: коммит вызывающего workflow; вызов через "./" всегда из него же.
+      - name: Наш CI и spec
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: ci
+          persist-credentials: false
+
+      - name: Установить .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          # Отдельный каталог: иначе dotnet взял бы самый новый SDK из образа раннера.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Собрать
+        run: dotnet build projects/GKv3/GEDKeeper3.sln -c Release -p:Platform="$PLATFORM"
+        working-directory: src
+
+      - name: Тесты
+        run: dotnet test projects/GKTests/GKTests.net.csproj -c Release -p:Platform="$PLATFORM" --no-build
+        working-directory: src
+
+      # OpenCV для распознавания лиц: ~11 минут, от версии GEDKeeper не зависит, поэтому в кэше.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: opencv
+        with:
+          path: opencv
+          key: opencv-${{ matrix.arch }}-${{ hashFiles('ci/.github/scripts/build-opencv.sh') }}
+
+      # В Rocky 9, чтобы хватило самой старой glibc из поддерживаемых.
+      - name: Собрать OpenCV
+        if: steps.opencv.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p opencv
+          docker run --rm -v "$PWD/ci:/ci:ro" -v "$PWD/opencv:/out" docker.io/library/rockylinux:9 \
+            bash /ci/.github/scripts/build-opencv.sh /out
+
+      # Rocky 9: самый старый rpm из поддерживаемых, пакет читают все остальные.
+      # Spec свой, из ветки CI. Аргументы: исходники, arch, версия, результат, OpenCV.
+      - name: Упаковать
+        run: |
+          mkdir out
+          docker run --rm \
+            -v "$PWD/src:/src" -v "$PWD/ci:/ci:ro" -v "$PWD/out:/out" -v "$PWD/opencv:/opencv:ro" \
+            docker.io/library/rockylinux:9 \
+            bash -c 'dnf -y -q install rpm-build file cpio && exec bash /ci/.github/scripts/package-rpm.sh "$@"' \
+            _ /src "$ARCH" "${TAG#v}" /out /opencv/libOpenCvSharpExtern.so
+
+      - name: Проверить пакет
+        run: |
+          shopt -s nullglob
+          files=(out/*.rpm)
+          if [ ${#files[@]} != 1 ]; then
+            echo "::error::Ожидался один RPM, получено: ${#files[@]}"
+            exit 1
+          fi
+          info=$(docker run --rm -v "$PWD/out:/out:ro" docker.io/library/rockylinux:9 \
+            rpm -qp --qf '%{NAME} %{VERSION} %{ARCH}' "/${files[0]}")
+          if [ "$info" != "gedkeeper ${TAG#v} $ARCH" ]; then
+            echo "::error::Неверные метаданные пакета: $info"
+            exit 1
+          fi
+
+      # Тег в имени: в одном прогоне sync.yml может собираться несколько тегов.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm-${{ inputs.tag }}-${{ matrix.arch }}
+          path: out/*.rpm
+          if-no-files-found: error
+          overwrite: true # перезапуск job в том же прогоне
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        os: [rockylinux-9, rockylinux-10, fedora-latest] # latest: текущий стабильный выпуск
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    name: smoke (${{ matrix.os }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Скрипты CI
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: ci
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-${{ inputs.tag }}-${{ matrix.arch }}
+          path: rpm
+
+      # Для проверки обновления. У самого первого релиза предыдущего нет, шаг ничего не скачает.
+      - name: Предыдущий релиз форка
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir old
+          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
+          prev=$(printf '%s\n' "$tags" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vu |
+            awk -v t="$TAG" '$0 == t { print p; exit } { p = $0 }')
+          if [ -n "$prev" ]; then
+            gh release download "$prev" --pattern "gedkeeper-*.$ARCH.rpm" --output old/old.rpm
+          fi
+
+      # X-сервер снаружи проверяемого контейнера: в чистый дистрибутив ставится только
+      # сам пакет, иначе инструменты проверки скрыли бы его недостающие зависимости.
+      - name: Установить X-сервер на раннер
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -qy install --no-install-recommends xvfb x11-utils xdotool imagemagick
+          # Обход: в Fedora GTK разбирает картинки в песочнице bwrap. На рабочем столе она доступна,
+          # а Ubuntu ограничивает user namespaces, без которых bwrap не работает.
+          # На раннере ещё не проверено: если smoke проходит и без этого, убрать.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Установить пакет и запустить
+        env:
+          OS: ${{ matrix.os }}
+        run: |
+          IMAGE=${OS/-/:}
+          rpm=$(ls rpm/*.rpm)
+          mkdir -m 777 diag
+          bash ci/.github/scripts/xserver.sh 99 "$PWD/diag" &
+          xserver=$!
+          trap 'kill "$xserver" || true' EXIT
+          for _ in {1..30}; do
+            [ ! -S /tmp/.X11-unix/X99 ] || break
+            sleep 1
+          done
+          if [ ! -S /tmp/.X11-unix/X99 ]; then
+            echo "::error::X-сервер на раннере не запустился"
+            cat diag/xvfb.log || true
+            exit 1
+          fi
+          # Обход: privileged ради той же песочницы, её ограничивает и Docker. Раннер одноразовый.
+          docker run --rm --privileged \
+            -v "$PWD/rpm:/rpm:ro" -v "$PWD/old:/old:ro" -v "$PWD/ci:/ci:ro" -v "$PWD/diag:/diag" \
+            -v /tmp/.X11-unix:/tmp/.X11-unix -e DISPLAY=:99 \
+            "docker.io/library/$IMAGE" \
+            bash /ci/.github/scripts/smoke-test.sh "/$rpm" /diag /old/old.rpm
+
+      - name: Подписать скриншот
+        if: always()
+        run: '[ ! -f diag/screen.png ] || cp diag/screen.png "$NAME.png"'
+        env:
+          NAME: ${{ matrix.os }}-${{ matrix.arch }}
+
+      - name: Скриншот
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshot-${{ inputs.tag }}-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ matrix.os }}-${{ matrix.arch }}.png
+          if-no-files-found: ignore # отсутствие снимка уже ошибка в smoke-test.sh
+          overwrite: true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-${{ inputs.tag }}-${{ matrix.os }}-${{ matrix.arch }}
+          path: diag
+          overwrite: true
+
+  screenshots:
+    needs: [build, smoke]
+    if: ${{ !cancelled() && needs.build.result == 'success' }} # и при неудачном smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # Номер попытки в имени: при перезапуске архив прошлой попытки уже занят.
+      - name: Собрать скриншоты в один архив
+        uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots-${{ inputs.tag }}${{ github.run_attempt > 1 && format('-{0}', github.run_attempt) || '' }}
+          pattern: screenshot-${{ inputs.tag }}-*
+          delete-merged: true
+
+  publish:
+    needs: [build, smoke]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rpm-${{ inputs.tag }}-*
+          path: rpm
+          merge-multiple: true
+
+      # Только RPM: остальные пакеты уже есть в релизах апстрима.
+      # Сначала черновик со всеми файлами, потом публикация: полуготовый релиз не виден.
+      - name: Опубликовать релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          cd rpm
+          for arch in x86_64 aarch64; do
+            if [ "$(find . -name "gedkeeper-${TAG#v}-*.$arch.rpm" | wc -l)" != 1 ]; then
+              echo "::error::Нужен ровно один RPM для $arch"
+              exit 1
+            fi
+          done
+
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | [.id, .draft, .author.login, .tag_name] | @tsv')
+          published=$(awk -F'\t' '$2 == "false" { print $4 }' <<<"$releases")
+          if grep -qxF -- "$TAG" <<<"$published"; then
+            echo "::notice::Релиз $TAG уже опубликован, не трогаю. Чтобы пересобрать, удалите его (тег оставьте)."
+            exit 0
+          fi
+
+          # Черновик от прерванного прогона удаляем; чужой, созданный вручную, нет.
+          while IFS=$'\t' read -r id draft author tag; do
+            [ "$draft" = true ] && [ "$tag" = "$TAG" ] || continue
+            if [ "$author" != 'github-actions[bot]' ]; then
+              echo "::error::Есть черновик $TAG, созданный $author: опубликуйте или удалите его"
+              exit 1
+            fi
+            echo "Удаляю незавершённый черновик $id"
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done <<<"$releases"
+
+          # По умолчанию Latest стал бы последний опубликованный, а не старший по версии.
+          newest=$(printf '%s\n' "$published" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          latest=false
+          [ "$newest" != "$TAG" ] || latest=true
+
+          sha256sum -- *.rpm >SHA256SUMS
+          cat >"$RUNNER_TEMP/notes.md" <<EOF
+          Unofficial RPM packages (x86_64, aarch64) for Rocky/RHEL 9, 10 and current Fedora, built from the upstream tag.
+          On Rocky/RHEL 10 enable EPEL first (needed to display photos): https://docs.fedoraproject.org/en-US/epel/
+
+          Changes and other packages: https://github.com/Serg-Norseman/GEDKeeper/releases/tag/$TAG
+          EOF
+          gh release create "$TAG" --verify-tag --draft --title "GEDKeeper $TAG (RPM)" \
+            --notes-file "$RUNNER_TEMP/notes.md" -- *.rpm SHA256SUMS
+          gh release edit "$TAG" --draft=false --latest="$latest"

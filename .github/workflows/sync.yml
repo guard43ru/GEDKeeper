@@ -1,0 +1,185 @@
+# Зеркалирует master и теги v* апстрима в форк, затем собирает RPM для новых тегов.
+# Ручной запуск собирает все теги без релиза, расписание - только что появившиеся.
+#
+# Почему сборка вызывается отсюда, а не по "on: push: tags": для события тега
+# GitHub берёт workflow из коммита самого тега, а там файлы апстрима, не наши.
+#
+# schedule работает только из ветки по умолчанию: ею должна быть feat-github-release.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '23 4 * * *' # раз в день, UTC; не в :00, там расписания GitHub опаздывают
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # с явным bash GitHub включает -eo pipefail
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    # Ключ хранится в environment, доступном только ветке feat-github-release: иначе его мог бы
+    # прочитать любой workflow апстрима, запустившийся на master форка.
+    environment: sync
+    timeout-minutes: 20
+    permissions:
+      contents: read # запись идёт по deploy key
+      actions: write # отключение workflow апстрима
+    outputs:
+      tags: ${{ steps.plan.outputs.tags }}
+    steps:
+      - name: Синхронизировать master и теги
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Встроенный GITHUB_TOKEN не вправе пушить изменения .github/workflows,
+          # а в master апстрима они есть. Поэтому SSH deploy key с правом записи.
+          SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+          UPSTREAM_URL: https://github.com/Serg-Norseman/GEDKeeper.git
+          FORK_URL: git@github.com:${{ github.repository }}.git
+          POLL_SECONDS: 10
+        run: |
+          : >"$RUNNER_TEMP/pushed"
+          # Пуш по deploy key, в отличие от GITHUB_TOKEN, запускает workflow апстрима
+          # на master форка. Отключаем все, кроме своих, и отменяем их прогоны.
+          disable_foreign() {
+            local foreign id path state runs run
+            foreign=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" --jq '
+              .workflows[]
+              | select(.path | startswith(".github/workflows/"))
+              | select(.path != ".github/workflows/sync.yml" and .path != ".github/workflows/build-rpm.yml")
+              | [.id, .path, .state] | @tsv')
+            [ -n "$foreign" ] || return 0
+            while IFS=$'\t' read -r id path state; do
+              if [ "$state" = active ]; then
+                echo "Отключаю $path"
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"
+              fi
+              runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id/runs?per_page=50" \
+                --jq '.workflow_runs[] | select(.status != "completed") | .id')
+              for run in $runs; do
+                echo "Отменяю прогон $run ($path)"
+                gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/cancel" >/dev/null ||
+                  echo "::warning::Прогон $run не отменён (возможно, уже завершился)"
+              done
+            done <<<"$foreign"
+          }
+
+          if [ -z "$SYNC_DEPLOY_KEY" ]; then
+            echo "::error::Не задан секрет SYNC_DEPLOY_KEY (приватная часть deploy key с правом записи)"
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          (umask 077; printf '%s\n' "$SYNC_DEPLOY_KEY" >"$work/key")
+          # Ключи хоста берём из API по TLS, а не ssh-keyscan, который верит кому угодно.
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' >"$work/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts"
+
+          disable_foreign
+
+          git ls-remote --refs "$UPSTREAM_URL" refs/heads/master 'refs/tags/v*' >"$work/upstream"
+          git ls-remote --refs "$FORK_URL" refs/heads/master 'refs/tags/v*' >"$work/fork"
+
+          sha_of() { awk -v ref="$2" '$2 == ref { print $1 }' "$work/$1"; }
+          up_master=$(sha_of upstream refs/heads/master)
+          fork_master=$(sha_of fork refs/heads/master)
+          if [ -z "$up_master" ]; then
+            echo "::error::В апстриме нет ветки master"
+            exit 1
+          fi
+
+          failed=0
+          refspecs=()
+          while read -r sha ref; do
+            [[ $ref == refs/tags/* ]] || continue
+            fork_sha=$(sha_of fork "$ref")
+            if [ -z "$fork_sha" ]; then
+              refspecs+=("$ref:$ref")
+            elif [ "$fork_sha" != "$sha" ]; then
+              echo "::error::Тег ${ref#refs/tags/} расходится: форк $fork_sha, апстрим $sha. Теги не перезаписываем, разберитесь вручную."
+              failed=1
+            fi
+          done <"$work/upstream"
+          [ "$up_master" = "$fork_master" ] || refspecs+=(refs/heads/master:refs/heads/master)
+
+          if [ "$failed" = 0 ] && [ ${#refspecs[@]} = 0 ]; then
+            echo "Изменений нет"
+            exit 0
+          fi
+
+          git init -q --bare "$work/repo"
+          cd "$work/repo"
+          git fetch -q --no-tags "$UPSTREAM_URL" refs/heads/master:refs/heads/master 'refs/tags/v*:refs/tags/v*'
+          # Если истории форка нет в апстриме, merge-base вернёт ошибку: это тоже расхождение.
+          if [ -n "$fork_master" ] && ! git merge-base --is-ancestor "$fork_master" refs/heads/master 2>/dev/null; then
+            echo "::error::master форка ($fork_master) не предок master апстрима ($up_master): нужен force, вручную."
+            failed=1
+          fi
+          if [ "$failed" != 0 ]; then
+            echo "::error::Есть расхождения, в форк ничего не отправлено"
+            exit 1
+          fi
+
+          printf 'Отправляю: %s\n' "${refspecs[@]%%:*}"
+          git push --atomic "$FORK_URL" "${refspecs[@]}"
+          printf '%s\n' "${refspecs[@]%%:*}" >"$RUNNER_TEMP/pushed"
+
+          # Новые workflow апстрима видны в API лишь после пуша и с задержкой.
+          for _ in 1 2 3 4 5 6; do
+            sleep "$POLL_SECONDS"
+            disable_foreign
+          done
+
+      - name: Найти теги без релиза
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK_READ_URL: https://github.com/${{ github.repository }}.git
+          MIN_TAG: v3.17.0 # более старые версии не собираем
+        run: |
+          # По расписанию собираем только теги, пришедшие в этом прогоне: иначе неудачная сборка
+          # повторялась бы каждый день. Повторить: запустить этот workflow вручную.
+          git ls-remote --refs "$FORK_READ_URL" 'refs/tags/v*' >"$RUNNER_TEMP/refs"
+          # Черновик релизом не считается: он остаётся от прерванной публикации.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name' >"$RUNNER_TEMP/released"
+
+          tags=()
+          while read -r _ ref; do
+            tag=${ref#refs/tags/}
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            [ "$(printf '%s\n' "$MIN_TAG" "$tag" | sort -V | head -n1)" = "$MIN_TAG" ] || continue
+            if [ "$GITHUB_EVENT_NAME" = schedule ] && ! grep -qxF -- "$ref" "$RUNNER_TEMP/pushed"; then
+              continue
+            fi
+            grep -qxF -- "$tag" "$RUNNER_TEMP/released" || tags+=("$tag")
+          done <"$RUNNER_TEMP/refs"
+
+          json=$(jq -cn '$ARGS.positional' --args -- "${tags[@]}")
+          echo "tags=$json" >>"$GITHUB_OUTPUT"
+          echo "К сборке: $json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.tags != '[]' # пустая matrix была бы ошибкой
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.sync.outputs.tags) }}
+    # Права вызываемого workflow не шире этих; внутри они сужены по job.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-rpm.yml
+    with:
+      tag: ${{ matrix.tag }}
+      # Общий выключатель: пока переменная репозитория не равна true, релизы не публикуются
+      # ни по расписанию, ни вручную, RPM остаются в artifacts.
+      publish: ${{ vars.PUBLISH_RELEASES == 'true' }}
